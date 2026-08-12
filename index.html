@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Cuenca Eclipse Ridge Check</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:#000; color:#fff; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; overflow:hidden; }
+  #video { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; background:#111; }
+  #shade { position:fixed; inset:0; background:linear-gradient(to bottom,rgba(0,0,0,.48),transparent 24%,transparent 67%,rgba(0,0,0,.64)); pointer-events:none; }
+  #cross { position:fixed; left:50%; top:50%; width:42px; height:42px; transform:translate(-50%,-50%); pointer-events:none; }
+  #cross:before,#cross:after { content:""; position:absolute; background:#fff; box-shadow:0 0 3px #000; }
+  #cross:before { width:42px;height:2px;left:0;top:20px; }
+  #cross:after { width:2px;height:42px;left:20px;top:0; }
+  #cross .ring { position:absolute; width:14px;height:14px;border:2px solid #fff;border-radius:50%;left:14px;top:14px;box-shadow:0 0 3px #000; }
+  .top { position:fixed; top:max(10px,env(safe-area-inset-top)); left:10px; right:10px; display:flex; gap:8px; align-items:flex-start; }
+  .panel { background:rgba(0,0,0,.63); backdrop-filter:blur(8px); border:1px solid rgba(255,255,255,.2); border-radius:12px; padding:10px 12px; }
+  #status { flex:1; min-width:0; font-size:13px; line-height:1.35; }
+  #status strong { font-size:15px; }
+  #readout { margin-top:5px; font-variant-numeric:tabular-nums; }
+  #guide { position:fixed; left:50%; top:39%; transform:translate(-50%,-50%); width:min(90vw,520px); text-align:center; text-shadow:0 1px 5px #000; pointer-events:none; }
+  #guide .big { font-size:28px; font-weight:800; line-height:1.05; }
+  #guide .small { margin-top:5px; font-size:14px; }
+  .bottom { position:fixed; left:10px; right:10px; bottom:max(10px,env(safe-area-inset-bottom)); display:flex; flex-direction:column; gap:8px; }
+  .row { display:flex; gap:8px; }
+  button, select { appearance:none; border:1px solid rgba(255,255,255,.25); background:rgba(20,20,20,.82); color:#fff; border-radius:12px; padding:12px 14px; font:600 14px system-ui; }
+  button { flex:1; }
+  button.primary { background:#fff; color:#000; }
+  button:disabled { opacity:.4; }
+  select { flex:1; }
+  #result { display:none; font-size:14px; line-height:1.35; }
+  #result.ok { display:block; }
+  .good { color:#87ff9a; font-weight:800; }
+  .bad { color:#ff8787; font-weight:800; }
+  .warn { color:#ffd56a; font-weight:700; }
+  #debug { font-size:11px; opacity:.75; margin-top:4px; }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted></video>
+<div id="shade"></div>
+
+<div id="cross"><div class="ring"></div></div>
+
+<div class="top">
+  <div class="panel" id="status">
+    <strong>Cuenca · Calle Trabuco 9</strong>
+    <div id="state">Нажми «Старт» и разреши камеру/датчики.</div>
+    <div id="readout"></div>
+    <div id="debug"></div>
+  </div>
+</div>
+
+<div id="guide">
+  <div class="big" id="guideBig"></div>
+  <div class="small" id="guideSmall"></div>
+</div>
+
+<div class="bottom">
+  <div class="panel" id="result"></div>
+  <div class="row">
+    <select id="eventSel">
+      <option value="MAX">MAX · 20:32:33</option>
+      <option value="C2">C2 · 20:32:06</option>
+      <option value="C3">C3 · 20:32:59</option>
+    </select>
+    <button id="markBtn" disabled>Отметить гряду</button>
+  </div>
+  <div class="row">
+    <button id="startBtn" class="primary">Старт</button>
+    <button id="calBtn" disabled>Калибровать по Солнцу</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const LAT = 40.0811835;
+  const LON = -2.1285368;
+  const EVENTS = {
+    C2: new Date("2026-08-12T18:32:06Z"),
+    MAX:new Date("2026-08-12T18:32:33Z"),
+    C3: new Date("2026-08-12T18:32:59Z")
+  };
+  const SUN_RADIUS_DEG = 0.266;
+
+  const video = document.getElementById("video");
+  const startBtn = document.getElementById("startBtn");
+  const calBtn = document.getElementById("calBtn");
+  const markBtn = document.getElementById("markBtn");
+  const eventSel = document.getElementById("eventSel");
+  const stateEl = document.getElementById("state");
+  const readout = document.getElementById("readout");
+  const debug = document.getElementById("debug");
+  const guideBig = document.getElementById("guideBig");
+  const guideSmall = document.getElementById("guideSmall");
+  const result = document.getElementById("result");
+
+  let orientation = null;
+  let calibrated = false;
+  let azOffset = 0;
+  let altOffset = 0;
+  let lastRawPointing = null;
+
+  const d2r = Math.PI / 180;
+  const r2d = 180 / Math.PI;
+  const norm360 = x => ((x % 360) + 360) % 360;
+  const wrap180 = x => { x = norm360(x); return x > 180 ? x - 360 : x; };
+  const clamp = (v,a,b) => Math.max(a, Math.min(b,v));
+
+  function julianDate(date) { return date.getTime() / 86400000 + 2440587.5; }
+
+  function sunPosition(date, latDeg, lonDeg) {
+    const jd = julianDate(date);
+    const T = (jd - 2451545.0) / 36525;
+    let L0 = norm360(280.46646 + T*(36000.76983 + T*0.0003032));
+    let M  = norm360(357.52911 + T*(35999.05029 - 0.0001537*T));
+    const Mr = M*d2r;
+    const C = Math.sin(Mr)*(1.914602 - T*(0.004817 + 0.000014*T)) + Math.sin(2*Mr)*(0.019993 - 0.000101*T) + Math.sin(3*Mr)*0.000289;
+    const trueLong = L0 + C;
+    const omega = 125.04 - 1934.136*T;
+    const lambda = (trueLong - 0.00569 - 0.00478*Math.sin(omega*d2r))*d2r;
+    const seconds = 21.448 - T*(46.815 + T*(0.00059 - T*0.001813));
+    const eps0 = 23 + (26 + seconds/60)/60;
+    const eps = (eps0 + 0.00256*Math.cos(omega*d2r))*d2r;
+    let ra = Math.atan2(Math.cos(eps)*Math.sin(lambda), Math.cos(lambda))*r2d;
+    ra = norm360(ra);
+    const dec = Math.asin(Math.sin(eps)*Math.sin(lambda));
+    const gmst = norm360(280.46061837 + 360.98564736629*(jd - 2451545.0) + 0.000387933*T*T - T*T*T/38710000);
+    const lst = norm360(gmst + lonDeg);
+    const H = wrap180(lst - ra)*d2r;
+    const lat = latDeg*d2r;
+    const sinAlt = Math.sin(lat)*Math.sin(dec) + Math.cos(lat)*Math.cos(dec)*Math.cos(H);
+    let alt = Math.asin(clamp(sinAlt,-1,1))*r2d;
+    let az = Math.atan2(Math.sin(H), Math.cos(H)*Math.sin(lat) - Math.tan(dec)*Math.cos(lat))*r2d + 180;
+    az = norm360(az);
+    let refr = 0;
+    if (alt > -0.575 && alt < 85) {
+      const h = alt;
+      refr = (1.02 / Math.tan((h + 10.3/(h + 5.11))*d2r)) / 60;
+    }
+    return { az, alt: alt + refr, geometricAlt: alt };
+  }
+
+  function rawCameraPointing(alphaDeg, betaDeg, gammaDeg) {
+    const a = alphaDeg*d2r, b = betaDeg*d2r, g = gammaDeg*d2r;
+    let x = -Math.sin(g), y = 0, z = -Math.cos(g);
+    const y2 = y*Math.cos(b) - z*Math.sin(b);
+    const z2 = y*Math.sin(b) + z*Math.cos(b);
+    y = y2; z = z2;
+    const x2 = x*Math.cos(a) - y*Math.sin(a);
+    const y3 = x*Math.sin(a) + y*Math.cos(a);
+    x = x2; y = y3;
+    const screenAngle = (screen.orientation && typeof screen.orientation.angle === "number") ? screen.orientation.angle : (window.orientation || 0);
+    const alt = Math.asin(clamp(z,-1,1))*r2d;
+    let az = norm360(Math.atan2(x, y)*r2d);
+    return { az, alt, screenAngle };
+  }
+
+  function correctedPointing() {
+    if (!lastRawPointing) return null;
+    return { az: norm360(lastRawPointing.az + azOffset), alt: lastRawPointing.alt + altOffset };
+  }
+  function target() { return sunPosition(EVENTS[eventSel.value], LAT, LON); }
+  function arrows(dAz, dAlt) {
+    const h = Math.abs(dAz) < 0.25 ? "✓" : (dAz > 0 ? "→" : "←");
+    const v = Math.abs(dAlt) < 0.25 ? "✓" : (dAlt > 0 ? "↑" : "↓");
+    return `${h} ${Math.abs(dAz).toFixed(1)}°   ${v} ${Math.abs(dAlt).toFixed(1)}°`;
+  }
+
+  function render() {
+    if (!orientation || !lastRawPointing) return;
+    const p = correctedPointing();
+    const t = target();
+    if (!calibrated) {
+      guideBig.textContent = "Наведи крест на настоящее Солнце";
+      guideSmall.textContent = "Смотри на экран телефона, не на Солнце напрямую. Затем нажми «Калибровать».";
+      readout.textContent = `sensor az ${lastRawPointing.az.toFixed(1)}° · alt ${lastRawPointing.alt.toFixed(1)}°`;
+      return;
+    }
+    const dAz = wrap180(t.az - p.az);
+    const dAlt = t.alt - p.alt;
+    guideBig.textContent = arrows(dAz,dAlt);
+    guideSmall.textContent = (Math.abs(dAz) < 0.35 && Math.abs(dAlt) < 0.35) ? "Центр креста ≈ положение Солнца в выбранный момент." : "Поворачивай телефон по стрелкам, пока обе ошибки не станут ≈0°.";
+    readout.textContent = `камера ${p.az.toFixed(2)}° / ${p.alt.toFixed(2)}° · ${eventSel.value} ${t.az.toFixed(2)}° / ${t.alt.toFixed(2)}°`;
+    debug.textContent = lastRawPointing.screenAngle ? `Экран повернут на ${lastRawPointing.screenAngle}°. Для точности используй portrait.` : "";
+    markBtn.disabled = false;
+  }
+
+  function onOrientation(e) {
+    if (e.alpha == null || e.beta == null || e.gamma == null) return;
+    orientation = { alpha:e.alpha, beta:e.beta, gamma:e.gamma, absolute:e.absolute };
+    lastRawPointing = rawCameraPointing(e.alpha,e.beta,e.gamma);
+    render();
+  }
+
+  async function requestOrientationPermissionIfNeeded() {
+    if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+      const state = await DeviceOrientationEvent.requestPermission();
+      if (state !== "granted") throw new Error("Доступ к датчикам ориентации не разрешён.");
+    }
+  }
+
+  async function start() {
+    startBtn.disabled = true;
+    try {
+      if (!window.isSecureContext) throw new Error("Камера работает только в HTTPS/secure context.");
+      await requestOrientationPermissionIfNeeded();
+      const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:1920},height:{ideal:1080}},audio:false});
+      video.srcObject = stream;
+      await video.play();
+      try { if (screen.orientation && screen.orientation.lock) await screen.orientation.lock("portrait"); } catch (_) {}
+      window.addEventListener("deviceorientationabsolute", onOrientation, true);
+      window.addEventListener("deviceorientation", onOrientation, true);
+      stateEl.textContent = "Камера запущена. Держи телефон вертикально.";
+      calBtn.disabled = false;
+      startBtn.textContent = "Запущено";
+    } catch (err) {
+      stateEl.textContent = err.message || String(err);
+      startBtn.disabled = false;
+    }
+  }
+
+  function calibrate() {
+    if (!lastRawPointing) { stateEl.textContent = "Нет данных ориентации. Проверь разрешение Motion sensors."; return; }
+    const nowSun = sunPosition(new Date(), LAT, LON);
+    azOffset = wrap180(nowSun.az - lastRawPointing.az);
+    altOffset = nowSun.alt - lastRawPointing.alt;
+    calibrated = true;
+    stateEl.textContent = `Калибровано по Солнцу сейчас: ${nowSun.az.toFixed(2)}° / ${nowSun.alt.toFixed(2)}°.`;
+    result.className = "panel";
+    result.style.display = "none";
+    render();
+  }
+
+  function markRidge() {
+    if (!calibrated) return;
+    const p = correctedPointing();
+    const t = target();
+    const azErr = Math.abs(wrap180(p.az - t.az));
+    result.style.display = "block";
+    result.className = "panel ok";
+    if (azErr > 0.8) {
+      result.innerHTML = `<span class="warn">Сначала попади в нужный азимут.</span><br>Сейчас ошибка по азимуту ${azErr.toFixed(2)}°. Наведи крест на верх гряды именно в направлении ${t.az.toFixed(2)}° и нажми ещё раз.`;
+      return;
+    }
+    const ridgeAlt = p.alt;
+    const centerMargin = t.alt - ridgeAlt;
+    const lowerLimbMargin = t.alt - SUN_RADIUS_DEG - ridgeAlt;
+    const verdict = lowerLimbMargin > 0 ? `<span class="good">ВЕСЬ СОЛНЕЧНЫЙ ДИСК ВЫШЕ ГРЯДЫ</span>` : (centerMargin > 0 ? `<span class="warn">Центр выше гряды, но нижний край может быть закрыт</span>` : `<span class="bad">ЦЕНТР СОЛНЦА НИЖЕ ГРЯДЫ</span>`);
+    result.innerHTML = `${verdict}<br>Гряда: ${ridgeAlt.toFixed(2)}° · Солнце: ${t.alt.toFixed(2)}°<br>Запас нижнего края: <b>${lowerLimbMargin >= 0 ? "+" : ""}${lowerLimbMargin.toFixed(2)}°</b> (радиус Солнца ≈ ${SUN_RADIUS_DEG.toFixed(3)}°).<br><small>Для уверенности повтори отметку 2–3 раза после повторной калибровки.</small>`;
+  }
+
+  startBtn.addEventListener("click", start);
+  calBtn.addEventListener("click", calibrate);
+  markBtn.addEventListener("click", markRidge);
+  eventSel.addEventListener("change", () => { result.style.display="none"; render(); });
+  const t0 = target();
+  stateEl.textContent += ` MAX: ${t0.az.toFixed(2)}° / ${t0.alt.toFixed(2)}°.`;
+})();
+</script>
+</body>
+</html>
